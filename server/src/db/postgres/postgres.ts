@@ -26,6 +26,11 @@ const client = postgres({
   password: process.env.POSTGRES_PASSWORD,
   onnotice: () => {},
   max: maxConnections,
+  // Bounded so an unreachable database fails requests and health probes in
+  // seconds instead of holding them for the 30s library default.
+  connect_timeout: Number(process.env.POSTGRES_CONNECT_TIMEOUT_SECONDS) > 0
+    ? Number(process.env.POSTGRES_CONNECT_TIMEOUT_SECONDS)
+    : 10,
 });
 
 // Create drizzle ORM instance

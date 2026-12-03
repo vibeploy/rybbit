@@ -10,12 +10,15 @@ import {
   PutBucketLifecycleConfigurationCommand,
 } from "@aws-sdk/client-s3";
 import { NodeHttpHandler } from "@smithy/node-http-handler";
+import { Agent as HttpAgent } from "node:http";
+import { Agent as HttpsAgent } from "node:https";
 import { Readable } from "stream";
 import { gunzipSync } from "zlib";
 import { compress as zstdCompress, decompress as zstdDecompress } from "@mongodb-js/zstd";
 import { IS_CLOUD } from "../../lib/const.js";
 import { createServiceLogger } from "../../lib/logger/logger.js";
 import { SESSION_REPLAY_RETENTION_DAYS, SESSION_REPLAY_RETENTION_HOURS } from "../../lib/sessionReplayRetention.js";
+import { replayStorageCircuit } from "../replay/replayIngestGuard.js";
 
 const REPLAY_RETENTION_RULE_ID = "rybbit-session-replay-retention";
 
@@ -24,6 +27,16 @@ const REPLAY_RETENTION_RULE_ID = "rybbit-session-replay-retention";
 const S3_CONNECTION_TIMEOUT_MS = 3_000;
 const S3_REQUEST_TIMEOUT_MS = 15_000;
 const S3_MAX_ATTEMPTS = 2;
+// Hard upper bound for one replay upload including SDK retries, so a store
+// that accepts connections but never answers cannot hold a request open.
+const S3_PUT_DEADLINE_MS = Number(process.env.SESSION_REPLAY_S3_PUT_DEADLINE_MS) > 0
+  ? Number(process.env.SESSION_REPLAY_S3_PUT_DEADLINE_MS)
+  : 10_000;
+// Bounded socket pool: excess uploads wait for a socket inside the deadline
+// instead of opening unbounded connections to a struggling store.
+const S3_MAX_SOCKETS = Number(process.env.SESSION_REPLAY_S3_MAX_SOCKETS) > 0
+  ? Number(process.env.SESSION_REPLAY_S3_MAX_SOCKETS)
+  : 50;
 
 const DELETE_OBJECTS_CHUNK = 1000;
 
@@ -50,6 +63,8 @@ class R2StorageService {
       const httpHandler = new NodeHttpHandler({
         connectionTimeout: S3_CONNECTION_TIMEOUT_MS,
         requestTimeout: S3_REQUEST_TIMEOUT_MS,
+        httpAgent: new HttpAgent({ keepAlive: true, maxSockets: S3_MAX_SOCKETS }),
+        httpsAgent: new HttpsAgent({ keepAlive: true, maxSockets: S3_MAX_SOCKETS }),
       });
       const originalHandle = httpHandler.handle.bind(httpHandler);
 
@@ -170,7 +185,11 @@ class R2StorageService {
     const jsonBuffer = Buffer.from(JSON.stringify(eventDataArray));
     const compressed = await zstdCompress(jsonBuffer, 3); // level 3 = good balance
 
-    await this.client.send(
+    const client = this.client;
+    // The circuit breaker fails fast while storage is known to be down; the
+    // abort signal bounds a single upload even when storage hangs.
+    await replayStorageCircuit.run(() =>
+      client.send(
       new PutObjectCommand({
         Bucket: this.bucketName,
         Key: key,
@@ -183,7 +202,9 @@ class R2StorageService {
           eventCount: eventDataArray.length.toString(),
           compression: "zstd",
         },
-      })
+      }),
+      { abortSignal: AbortSignal.timeout(S3_PUT_DEADLINE_MS) }
+      )
     );
 
     return { key, sizeBytes: compressed.length };

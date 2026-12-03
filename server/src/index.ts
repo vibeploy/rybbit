@@ -121,11 +121,13 @@ import {
 import { updateMemberSiteAccess } from "./api/memberAccess/index.js";
 import { listTeams, createTeam, updateTeam, deleteTeam } from "./api/teams/index.js";
 import { SESSION_REPLAY_BODY_LIMIT_BYTES } from "./api/sessionReplay/bodyLimit.js";
+import type { RecordSessionReplayRequest } from "./types/sessionReplay.js";
 import {
   deleteSessionReplay,
   getSessionReplayEvents,
   getSessionReplays,
   recordSessionReplay,
+  recordSessionReplayPrecheck,
 } from "./api/sessionReplay/index.js";
 import {
   addSite,
@@ -213,6 +215,8 @@ import { startSiteBaselineRefresh } from "./services/tracker/botBlocking/siteBas
 import { usageService } from "./services/usageService.js";
 import { weeklyReportService } from "./services/weekyReports/weeklyReportService.js";
 import { handleAppSumoWebhook, activateAppSumoLicense } from "./api/as/index.js";
+import { healthMonitor } from "./lib/healthMonitor.js";
+import { eventLoopLag, getReplayIngestGuard } from "./services/replay/replayIngestGuard.js";
 
 // Reject requests whose shared time query params are present but invalid.
 // Historically they were silently dropped, so endpoints ran over all time and
@@ -526,7 +530,11 @@ async function analyticsRoutes(fastify: FastifyInstance) {
 
 async function sessionReplayRoutes(fastify: FastifyInstance) {
   // Session Replay
-  fastify.post("/session-replay/record/:siteId", { bodyLimit: SESSION_REPLAY_BODY_LIMIT_BYTES }, recordSessionReplay); // Public - tracking endpoint
+  fastify.post<{ Params: { siteId: string }; Body: RecordSessionReplayRequest }>(
+    "/session-replay/record/:siteId",
+    { bodyLimit: SESSION_REPLAY_BODY_LIMIT_BYTES, onRequest: recordSessionReplayPrecheck },
+    recordSessionReplay
+  ); // Public - tracking endpoint
   fastify.get("/sites/:siteId/session-replay/list", publicReplayRead, getSessionReplays);
   fastify.get("/sites/:siteId/session-replay/:sessionId", publicReplayRead, getSessionReplayEvents);
   fastify.delete("/sites/:siteId/session-replay/:sessionId", authReplayWrite, deleteSessionReplay);
@@ -656,8 +664,31 @@ async function apiRoutes(fastify: FastifyInstance) {
   await fastify.register(stripeAdminRoutes);
   await fastify.register(mcpRoutes);
 
-  // Health check
-  fastify.get("/health", { logLevel: "silent" }, (_: FastifyRequest, reply: FastifyReply) => reply.send("OK"));
+  // Liveness: cheap, reads cached state only. Fails when Postgres has been
+  // unreachable for a long window or the event loop is stuck, so a wedged
+  // process is restarted.
+  fastify.get("/health", { logLevel: "silent" }, (_: FastifyRequest, reply: FastifyReply) => {
+    const report = healthMonitor.liveness();
+    reply.header("Cache-Control", "no-store");
+    if (report.ok) return reply.send("OK");
+    return reply.status(503).send({ status: "unhealthy", reasons: report.reasons });
+  });
+
+  // Readiness: fails while a required dependency check fails or the process
+  // is overloaded. Replay storage is reported but never fails readiness: a
+  // replay outage must not take tracking and dashboards out of rotation.
+  fastify.get("/health/ready", { logLevel: "silent" }, (_: FastifyRequest, reply: FastifyReply) => {
+    const report = healthMonitor.readiness();
+    const replay = getReplayIngestGuard(() => r2Storage.isEnabled()).snapshot();
+    reply.header("Cache-Control", "no-store");
+    return reply.status(report.ok ? 200 : 503).send({
+      status: report.ok ? "ready" : "not_ready",
+      reasons: report.reasons,
+      eventLoopLagMs: report.eventLoopLagMs,
+      dependencies: report.dependencies,
+      sessionReplay: replay,
+    });
+  });
 }
 
 server.post("/api/track", trackEvent);
@@ -676,6 +707,11 @@ const start = async () => {
     // Every process runs this: the ClickHouse refresh is elected through Redis,
     // and each worker mirrors the shared result for the site-flood rules.
     startSiteBaselineRefresh();
+
+    // Every process that serves HTTP keeps its own health state: each has its
+    // own connection pool and event loop.
+    eventLoopLag.start();
+    healthMonitor.start();
 
     // Cron jobs should only run on the primary process (or in single-process mode)
     if (!cluster.isWorker) {

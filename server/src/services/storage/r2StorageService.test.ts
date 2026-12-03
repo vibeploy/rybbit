@@ -175,10 +175,14 @@ describe("r2Storage initialization", () => {
       forcePathStyle: true,
       maxAttempts: 2,
     });
-    expect(mocks.clientConfigs[0].requestHandler.options).toEqual({
+    expect(mocks.clientConfigs[0].requestHandler.options).toMatchObject({
       connectionTimeout: 3_000,
       requestTimeout: 15_000,
     });
+    const handlerOptions = mocks.clientConfigs[0].requestHandler.options;
+    expect(handlerOptions.httpsAgent.maxSockets).toBe(50);
+    expect(handlerOptions.httpsAgent.keepAlive).toBe(true);
+    expect(handlerOptions.httpAgent.maxSockets).toBe(50);
     expect(mocks.logger.info).toHaveBeenCalledWith(
       {
         bucket: "replay-batches",
@@ -320,6 +324,28 @@ describe("r2Storage.storeBatch", () => {
     expect(mocks.compress).toHaveBeenCalledOnce();
     // Per-batch failures are reported (aggregated) by the replay route, not here.
     expect(console.error).not.toHaveBeenCalled();
+  });
+
+  it("bounds each upload with an abort deadline", async () => {
+    mocks.send.mockResolvedValue({});
+    const storage = await loadStorage();
+
+    await storage.storeBatch(1, "session", [{}]);
+    const sendOptions = mocks.send.mock.calls[0][1];
+    expect(sendOptions.abortSignal).toBeInstanceOf(AbortSignal);
+    expect(sendOptions.abortSignal.aborted).toBe(false);
+  });
+
+  it("stops calling object storage once repeated uploads fail and fails fast instead", async () => {
+    mocks.send.mockRejectedValue(Object.assign(new Error("connect timeout"), { name: "TimeoutError" }));
+    const storage = await loadStorage();
+
+    for (let i = 0; i < 5; i++) {
+      await expect(storage.storeBatch(1, "session", [{}])).rejects.toThrow("connect timeout");
+    }
+    expect(mocks.send).toHaveBeenCalledTimes(5);
+    await expect(storage.storeBatch(1, "session", [{}])).rejects.toMatchObject({ name: "ReplayStorageCircuitOpen" });
+    expect(mocks.send).toHaveBeenCalledTimes(5);
   });
 
   it("allows independent stores to progress concurrently", async () => {

@@ -1,7 +1,7 @@
 import { FastifyReply, FastifyRequest } from "fastify";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RecordSessionReplayRequest } from "../../types/sessionReplay.js";
-import { recordSessionReplay } from "./recordSessionReplay.js";
+import { recordSessionReplay, recordSessionReplayPrecheck } from "./recordSessionReplay.js";
 import { ReplayObjectStorageUnavailableError } from "../../services/replay/replayObjectStorageError.js";
 
 const mocks = vi.hoisted(() => ({
@@ -13,6 +13,17 @@ const mocks = vi.hoisted(() => ({
   loggerInfo: vi.fn(),
   loggerError: vi.fn(),
   loggerWarn: vi.fn(),
+  tryAdmit: vi.fn(),
+  precheck: vi.fn(),
+  release: vi.fn(),
+}));
+
+vi.mock("../../services/storage/r2StorageService.js", () => ({
+  r2Storage: { isEnabled: () => true },
+}));
+
+vi.mock("../../services/replay/replayIngestGuard.js", () => ({
+  getReplayIngestGuard: () => ({ tryAdmit: mocks.tryAdmit, precheck: mocks.precheck }),
 }));
 
 vi.mock("../../lib/siteConfig.js", () => ({
@@ -108,6 +119,11 @@ function createReply(): ReplyStub {
       this.sentPayload = payload;
       return this;
     }),
+    headers: {} as Record<string, string>,
+    header: vi.fn(function (this: ReplyStub & { headers: Record<string, string> }, name: string, value: string) {
+      this.headers[name] = value;
+      return this;
+    }),
   };
 
   return reply as unknown as ReplyStub;
@@ -121,6 +137,7 @@ describe("recordSessionReplay exclusions", () => {
     mocks.isSiteOverLimit.mockReturnValue(false);
     mocks.isSiteWithoutReplay.mockReturnValue(false);
     mocks.recordEvents.mockResolvedValue(undefined);
+    mocks.tryAdmit.mockReturnValue({ admitted: true, release: mocks.release });
   });
 
   it("records the replay when the Site Exclusion Decision accepts the request", async () => {
@@ -280,5 +297,49 @@ describe("recordSessionReplay exclusions", () => {
       success: true,
       message: "Session replay not recorded - user agent excluded",
     });
+  });
+
+  it("sheds the upload before any site lookup when the ingest guard rejects it", async () => {
+    mocks.tryAdmit.mockReturnValue({ admitted: false, reason: "storage_circuit_open", retryAfterSeconds: 12 });
+    const reply = createReply() as ReplyStub & { headers: Record<string, string> };
+
+    await recordSessionReplay(createRequest(), reply);
+
+    expect(reply.statusCodeValue).toBe(503);
+    expect(reply.headers["Retry-After"]).toBe("12");
+    expect(mocks.getConfig).not.toHaveBeenCalled();
+    expect(mocks.recordEvents).not.toHaveBeenCalled();
+    expect(mocks.release).not.toHaveBeenCalled();
+  });
+
+  it("releases the admission slot after success and after failure", async () => {
+    await recordSessionReplay(createRequest(), createReply());
+    expect(mocks.release).toHaveBeenCalledTimes(1);
+
+    mocks.recordEvents.mockRejectedValueOnce(new Error("boom"));
+    const reply = createReply();
+    await recordSessionReplay(createRequest(), reply);
+    expect(reply.statusCodeValue).toBe(500);
+    expect(mocks.release).toHaveBeenCalledTimes(2);
+
+    mocks.recordEvents.mockRejectedValueOnce(new ReplayObjectStorageUnavailableError(42, 1, new Error("down")));
+    const storageReply = createReply() as ReplyStub & { headers: Record<string, string> };
+    await recordSessionReplay(createRequest(), storageReply);
+    expect(storageReply.statusCodeValue).toBe(503);
+    expect(storageReply.headers["Retry-After"]).toBe("10");
+    expect(mocks.release).toHaveBeenCalledTimes(3);
+  });
+
+  it("refuses in the pre-body hook while the guard is rejecting, and passes through otherwise", async () => {
+    mocks.precheck.mockReturnValueOnce({ admitted: false, reason: "event_loop_lag", retryAfterSeconds: 5 });
+    const rejected = createReply() as ReplyStub & { headers: Record<string, string> };
+    await recordSessionReplayPrecheck(createRequest(), rejected);
+    expect(rejected.statusCodeValue).toBe(503);
+    expect(rejected.headers["Retry-After"]).toBe("5");
+
+    mocks.precheck.mockReturnValueOnce(null);
+    const passed = createReply();
+    await recordSessionReplayPrecheck(createRequest(), passed);
+    expect(passed.send).not.toHaveBeenCalled();
   });
 });

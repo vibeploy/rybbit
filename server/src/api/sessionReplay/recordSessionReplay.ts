@@ -10,8 +10,22 @@ import { usageService } from "../../services/usageService.js";
 import { RecordSessionReplayRequest } from "../../types/sessionReplay.js";
 import { collectCandidateClientIps, resolveClientIp } from "../../services/tracker/resolveClientIp.js";
 import { decideSiteExclusion } from "../../services/sites/siteExclusionDecision.js";
+import { getReplayIngestGuard, type ReplayAdmission } from "../../services/replay/replayIngestGuard.js";
+import { r2Storage } from "../../services/storage/r2StorageService.js";
 
 const droppedReplayBatches = new DroppedReplayBatchReporter(60_000);
+let shedSinceLastLog = 0;
+let lastShedLogAt: number | null = null;
+
+/** One warn line per minute while uploads are being shed, with the count since the last line. */
+function takeShedLogCount(now = Date.now()): number | null {
+  shedSinceLastLog += 1;
+  if (lastShedLogAt !== null && now - lastShedLogAt < 60_000) return null;
+  const count = shedSinceLastLog;
+  shedSinceLastLog = 0;
+  lastShedLogAt = now;
+  return count;
+}
 
 const recordSessionReplaySchema = z.object({
   userId: z.string(),
@@ -60,6 +74,33 @@ function parseReplayPageUrl(pageUrl: string | undefined): {
   }
 }
 
+function sendShed(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  rejection: Extract<ReplayAdmission, { admitted: false }>
+) {
+  const shedCount = takeShedLogCount();
+  if (shedCount !== null) {
+    request.log.warn(
+      { shedRequests: shedCount, lastReason: rejection.reason },
+      "Shed session replay uploads to protect the backend; nothing was written"
+    );
+  }
+  return reply
+    .status(503)
+    .header("Retry-After", String(rejection.retryAfterSeconds))
+    .send({ success: false, error: "Session replay temporarily unavailable" });
+}
+
+/**
+ * onRequest hook: runs before the body is read, so a shed upload never
+ * buffers its (up to several MB) body.
+ */
+export async function recordSessionReplayPrecheck(request: FastifyRequest, reply: FastifyReply) {
+  const rejection = getReplayIngestGuard(() => r2Storage.isEnabled()).precheck();
+  if (rejection && !rejection.admitted) return sendShed(request, reply, rejection);
+}
+
 export async function recordSessionReplay(
   request: FastifyRequest<{
     Params: { siteId: string };
@@ -67,6 +108,11 @@ export async function recordSessionReplay(
   }>,
   reply: FastifyReply
 ) {
+  // Admission runs before any other work: a shed request costs no site lookup,
+  // parsing, user/session write or object storage call.
+  const admission = getReplayIngestGuard(() => r2Storage.isEnabled()).tryAdmit();
+  if (!admission.admitted) return sendShed(request, reply, admission);
+
   try {
     // Get the site configuration to get the numeric siteId
     const siteConfiguration = await siteConfig.getConfig(request.params.siteId);
@@ -148,9 +194,14 @@ export async function recordSessionReplay(
           "Dropped session replay batches because object storage is unavailable; nothing was written to ClickHouse"
         );
       }
-      return reply.status(503).send({ success: false, error: "Session replay storage unavailable" });
+      return reply
+        .status(503)
+        .header("Retry-After", "10")
+        .send({ success: false, error: "Session replay storage unavailable" });
     }
     request.log.error(error as Error, "Error recording session replay");
     return reply.status(500).send({ error });
+  } finally {
+    admission.release();
   }
 }
